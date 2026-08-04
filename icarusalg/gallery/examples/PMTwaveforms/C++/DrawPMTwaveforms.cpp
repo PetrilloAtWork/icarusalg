@@ -62,14 +62,18 @@
 #include <string>
 #include <numeric> // std::reduce(), std::transform_reduce()
 #include <vector>
+#include <set>
 #include <map>
 #include <optional>
 #include <memory> // std::make_unique()
+#include <fstream> // std::ifstream
 #include <iostream> // std::cerr, std::endl
+#include <iomanip> // std::quoted
 #include <limits>
 #include <type_traits> // std::void_t
 #include <variant>
 #include <cmath> // std::round()
+#include <cstdlib> // std::strtol()
 
 
 #if !defined(__CLING__)
@@ -1717,6 +1721,233 @@ std::unique_ptr<TGraph> DrawPMTwaveforms::drawWaveform
 
 
 // -----------------------------------------------------------------------------
+class EventListParser {
+  
+    public:
+  
+  struct ListEntry_t {
+    static constexpr art::RunNumber_t NoRun
+      = std::numeric_limits<art::RunNumber_t>::max();
+    static constexpr art::EventNumber_t NoEvent
+      = std::numeric_limits<art::EventNumber_t>::max();
+    
+    art::RunNumber_t run = NoRun;
+    art::SubRunNumber_t subRun = 1;
+    art::EventNumber_t firstEvent = NoEvent;
+    art::EventNumber_t lastEvent = NoEvent;
+    
+    constexpr bool isValid() const
+      { return run != NoRun && firstEvent != NoEvent && lastEvent >= firstEvent; }
+    
+    constexpr unsigned int nEvents() const
+      {
+        if (!isValid()) return 0;
+        return (lastEvent == NoEvent)? 1: (lastEvent - firstEvent + 1);
+      }
+  }; // ListEntry_t
+  
+  using EventList_t = std::set<art::EventID>;
+  
+  EventList_t parseStream(std::istream& stream) const;
+  
+    private:
+  
+  struct ParserError: std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
+  
+  ListEntry_t parseLine(std::istream& stream) const;
+  
+  void addToList(EventList_t& list, ListEntry_t const& entry) const;
+  
+  static std::string& strip(std::string& line);
+  
+}; // EventListParser
+
+
+auto EventListParser::parseStream(std::istream& stream) const -> EventList_t {
+  
+  std::string line;
+  unsigned int iLine = 0;
+  
+  EventList_t eventList;
+  while (std::getline(stream, line)) {
+    ++iLine;
+    
+    strip(line);
+    if (line.empty() || (line[0] == '#')) continue; // empty or comment line
+    
+    std::istringstream lineStream{ line };
+    
+    try {
+      addToList(eventList, parseLine(lineStream));
+    }
+    catch (ParserError const& e) {
+      mf::LogProblem("EventListParser") << "Error parsing line #" << iLine
+        << " of the event list.";
+      throw;
+    }
+    
+  } // while
+  
+  if (!stream.eof()) {
+    mf::LogWarning("EventListParser")
+      << "Parsing of the event list stopped after " << (iLine+1)
+      << " lines without reaching the end of file.";
+  }
+  
+  return eventList;
+} // EventListParser::parseStream()
+
+
+auto EventListParser::parseLine(std::istream& stream) const -> ListEntry_t {
+  
+  ListEntry_t entry;
+  while (stream) {
+    
+    std::string key, value;
+    
+    if (!(stream >> key)) break;
+    
+    if (key.empty() || (key[0] == '#')) break;
+    
+    // handle "key:value" with no spaces
+    bool needColumn = true;
+    if (auto const iCol = key.find(':'); iCol != std::string::npos) {
+      value = key.substr(iCol + 1);
+      key = key.substr(0, iCol);
+      needColumn = false;
+    }
+    
+    try {
+      if (value.empty() && !(stream >> value)) {
+        throw ParserError{ "No value available for key '" + key + "'." };
+      }
+      
+      if (!value.empty()) {
+        if (needColumn) {
+          if (value.front() == ':') {
+            value = value.substr(1);
+            if (value.empty() && !(stream >> value)) {
+              throw ParserError{ "No value available for key '" + key + "'!" };
+            }
+            needColumn = false;
+          }
+          else {
+            throw ParserError{ "Key '" + key + "' and value '" + value
+              + "' are not separated by ':'." };
+          }
+        }
+        else if (value.front() == ':') {
+          throw ParserError{ "Key '" + key + "' and value '" + value.substr(1)
+            + "' are separated by multiple ':'." };
+        }
+      } // if value is not empty yet
+      
+      if (value.empty() || (value[0] == '#')) {
+        throw ParserError{
+          "Line abruptly ended with a comment while looking for the value of '"
+          + key + "'"
+          };
+      }
+      
+      auto toInt = [](std::string const& s)
+        {
+          char* str_end = nullptr;
+          auto const val = std::strtol(s.c_str(), &str_end, 10);
+          if (str_end != (s.data() + s.size())) {
+            throw ParserError{ "Error converting '" + s
+              + "' into an integer (error from: '"
+              + s.substr(str_end - s.data()) + "'." };
+          }
+          return val;
+        };
+      
+      if (key == "Run" || key == "R") {
+        entry.run = toInt(value);
+      }
+      else if (key == "SubRun" || key == "S") {
+        entry.subRun = toInt(value);
+      }
+      else if (key == "Event" || key == "E") {
+        entry.firstEvent = toInt(value);
+      }
+      else if (key == "LastEvent" || key == "L") {
+        entry.lastEvent = toInt(value);
+      }
+      else {
+        throw ParserError
+          { "Unsupported key: '" + key + "' (='" + value + "')." };
+      }
+      
+    } // try
+    catch (ParserError const&) {
+      mf::LogProblem("EventListParser")
+        << "Error dealing with the value of key "
+        << std::quoted(key) << " (" << std::quoted(value) << ")";
+      throw;
+    }
+    
+  } // while (stream)
+  
+  if (!entry.isValid()) {
+    throw ParserError{ "Incomplete entry: needs at least Run and Event." };
+  }
+  
+  return entry;
+} // EventListParser::parseLine()
+
+
+void EventListParser::addToList
+  (EventList_t& list, ListEntry_t const& entry) const
+{
+  if (!entry.isValid()) return;
+  
+  art::EventNumber_t const lastEvent = entry.firstEvent + entry.nEvents();
+  
+  for (art::EventNumber_t event = entry.firstEvent; event < lastEvent; ++event)
+    list.emplace(entry.run, entry.subRun, event);
+  
+} // EventListParser::addToList()
+
+
+std::string& EventListParser::strip(std::string& line) {
+  std::string::size_type const start
+    = std::min(line.find_first_not_of(" \t"), line.size());
+  std::string::size_type const end
+    = std::min(line.find_last_not_of(" \t") + 1, line.size());
+  if (start >= end) line.clear();
+  else line = line.substr(start, end);
+  return line;
+} // EventListParser::strip()
+
+
+// -----------------------------------------------------------------------------
+std::set<art::EventID> parseEventList(std::string const& eventListFilePath) {
+  
+  if (eventListFilePath.empty()) return {};
+  
+  std::ifstream inputFile{ eventListFilePath };
+  if (!inputFile.is_open()) {
+    throw std::runtime_error
+      { "Can't open event list file '" + eventListFilePath + "'" };
+  }
+  
+  EventListParser parser;
+  
+  try {
+    return parser.parseStream(inputFile);
+  }
+  catch (std::runtime_error const&) {
+    mf::LogProblem("runAnalysis") << "Error parsing event list file '"
+      << eventListFilePath << "'.";
+    throw;
+  }
+  
+} // parseEventList()
+
+
+// -----------------------------------------------------------------------------
 struct AnalysisRunOptions_t {
 
   /// Path to the FHiCL configuration to be used for the services.
@@ -1728,6 +1959,8 @@ struct AnalysisRunOptions_t {
   std::optional<std::string> outputFile;
   std::optional<unsigned int> maxEvents; // 0 means unset
   std::optional<unsigned int> skipEvents;
+  
+  std::set<art::EventID> selectEvents;
 }; // AnalysisRunOptions_t
 
 
@@ -1811,12 +2044,27 @@ int runAnalysis(AnalysisRunOptions_t const& options) {
   plotAlg.prepare();
   
   unsigned int numEvents { 0U };
+  
+  std::set<art::EventID> remainingEvents
+    { begin(options.selectEvents), end(options.selectEvents) };
+  bool const bSelectingEvents = !remainingEvents.empty();
 
   /*
    * the event loop
    */
   if (maxEvents) // if user requested zero events, don't loop at all
   for (gallery::Event event(allInputFiles); !event.atEnd(); event.next()) {
+    
+    art::EventID const& eventID = event.eventAuxiliary().eventID();
+    if (bSelectingEvents) {
+      if (remainingEvents.count(eventID) == 0) {
+        mf::LogTrace("runAnalysis") << "Event " << eventID << " skipped.";
+        continue;
+      }
+      remainingEvents.erase(eventID);
+      mf::LogTrace("runAnalysis") << "Event " << eventID << " found ("
+        << remainingEvents.size() << " more to go).";
+    } // if event selection
     
     if (nSkip > 0) { --nSkip; continue; }
     
@@ -1825,7 +2073,6 @@ int runAnalysis(AnalysisRunOptions_t const& options) {
     // *************************************************************************
 
     ++numEvents;
-    art::EventID const& eventID = event.eventAuxiliary().eventID();
     {
       mf::LogVerbatim log("runAnalysis");
       log << "This is event " << event.fileEntry() << "-" << event.eventEntry()
@@ -1847,7 +2094,14 @@ int runAnalysis(AnalysisRunOptions_t const& options) {
       break;
     }
   } // for
-
+  
+  if (!remainingEvents.empty()) {
+    mf::LogWarning log("runAnalysis");
+    log << remainingEvents.size() << " of the requested events were not found:";
+    for (art::EventID const& eventID: remainingEvents)
+      log << "\n  " << eventID;
+  }
+  
   plotAlg.finish();
   
   pHistFile->Write();
@@ -1874,7 +2128,7 @@ int main(int argc, char** argv) {
   
   unsigned int maxEvents = 0;
   unsigned int skipEvents = 0;
-  std::string outputFile;
+  std::string outputFile, selectEventFilePath;
   namespace po = boost::program_options;
   po::options_description desc("Options");
   desc.add_options()
@@ -1883,6 +2137,8 @@ int main(int argc, char** argv) {
       "FHiCL configuration")
     ("output,o", po::value(&outputFile),
       "output ROOT file")
+    ("select", po::value(&selectEventFilePath),
+      "file in FHiCL format with the list of selected events")
     ("maxevents,n", po::value(&maxEvents),
       "maximum number of events (0 disables)")
     ("skip", po::value(&skipEvents),
@@ -1914,6 +2170,9 @@ int main(int argc, char** argv) {
   if (vm.count("maxevents") > 0) args.maxEvents = maxEvents;
   if (vm.count("skip") > 0) args.skipEvents = skipEvents;
   if (vm.count("output") > 0) args.outputFile = outputFile;
+  
+  if (vm.count("select") > 0)
+    args.selectEvents = parseEventList(selectEventFilePath);
 
   return runAnalysis(args);
 } // main()
