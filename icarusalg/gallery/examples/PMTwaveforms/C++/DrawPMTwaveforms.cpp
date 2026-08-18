@@ -13,6 +13,7 @@
 
 // SBN code
 #include "icarusalg/Utilities/ROOTutils.h" // util::ROOT::TDirectoryChanger
+#include "icarusalg/Utilities/StandardSelectorFor.h"
 #include "icarusalg/gallery/helpers/C++/expandInputFiles.h"
 #include "sbnobj/ICARUS/PMT/Data/WaveformBaseline.h"
 
@@ -28,6 +29,7 @@
 #include "lardataalg/Utilities/intervals_fhicl.h" // nanoseconds from FHiCL
 #include "lardataalg/Utilities/quantities/spacetime.h" // nanoseconds, ...
 #include "lardataalg/Utilities/StatCollector.h"
+#include "lardataalg/Utilities/MultipleChoiceSelection.h"
 #include "larcorealg/CoreUtils/enumerate.h"
 #include "larcorealg/CoreUtils/counter.h"
 
@@ -238,6 +240,8 @@ std::ostream& operator<< (std::ostream& out, ValueRange<T> const& range) {
   return out;
 } // operator<< (ValueRange)
 
+// --- END ---- Simple numeric algorithms --------------------------------------
+
 
 /// Lookup of settings by channel number.
 template <typename Setting>
@@ -279,8 +283,30 @@ class HWSettingMap {
 }; // HWSettingMap<>
 
 
+namespace {
+  template <typename Dest, typename Src>
+  Dest& append(Dest& dest, Src&& src)
+    {
+      static_assert(std::is_rvalue_reference_v<Src&&>, "src must be a R-value");
+      dest.insert(end(dest),
+        std::move_iterator{ begin(src) }, std::move_iterator{ end(src) });
+      return dest;
+    }
+} // local namespace
 
-// --- END ---- Simple numeric algorithms --------------------------------------
+
+/// Input source specification.
+struct InputSpec_t {
+  using Index_t = std::size_t;
+  
+  static constexpr Index_t NoIndex = std::numeric_limits<Index_t>::max();
+  
+  std::string inputFile;
+  Index_t index = NoIndex;
+  
+  bool hasIndex() const { return index != NoIndex; }
+  
+}; // InputSpec_t
 
 
 // --- BEGIN -- FHiCL interfaces -----------------------------------------------
@@ -335,6 +361,357 @@ struct BaselineInfo_t {
   double baselineAverage; ///< Average baseline of trusted and control region.
   double RMS; ///< Baseline RMS.
 }; // BaselineInfo_t
+
+
+// -----------------------------------------------------------------------------
+// Event loop helpers
+//
+
+template <typename T>
+constexpr T cappedSum(T a, T b, T cap = std::numeric_limits<T>::max()) {
+  static_assert(std::is_unsigned_v<T>, "Only unsigned types are supported.");
+  return (b >= cap) || (cap - b > a)? a + b: cap;
+}
+
+/// Use an implementation in `for(gallery::Event const& event: eventIteration)`.
+class EventIteration {
+  
+    public:
+  
+  class IterationManager {
+    
+      public:
+    using Event_t = gallery::Event; // alias
+    
+    virtual ~IterationManager() = default;
+    
+    bool restart();
+    
+    /// Returns whether there is a next one or not.
+    bool next();
+    
+    /// Returns the current event.
+    Event_t const& event() const { return doEvent(); }
+    
+      protected:
+    
+    std::size_t currentIndex() const { return fCurrentIndex; }
+    
+    IterationManager(
+      std::size_t maxEvents = std::numeric_limits<std::size_t>::max(),
+      std::size_t skip = 0
+      ): fBeginIndex{ skip }, fEndIndex{ cappedSum(fBeginIndex, maxEvents) }
+      { assert(fBeginIndex <= fEndIndex); }
+  
+    /// Sets the event to the next event and increases the counter.
+    bool fetchNext();
+    
+    // --- BEGIN ---  Virtual interface  -----------------------------------------
+    
+    /// Prepares the first event and returns whether it was successful.
+    virtual bool doRestart() = 0;
+    
+    /// Prepares the next event and returns whether that was successful.
+    virtual bool doNext() = 0;
+    
+    /// Returns a pointer to the current event.
+    virtual Event_t const& doEvent() const = 0;
+    
+    // ---- END ----  Virtual interface  -----------------------------------------
+      
+      private:
+    std::size_t const fBeginIndex = 0;
+    std::size_t const fEndIndex = std::numeric_limits<std::size_t>::max();
+    std::size_t fCurrentIndex = 0; ///< The count of the next event to be delivered.
+  
+  }; // IterationManager
+  
+  // this is not an independent iterator: it does depend on the "container".
+  class Iterator {
+    std::shared_ptr<IterationManager> fManager;
+    
+    void make_end() { fManager = nullptr; }
+    
+      public:
+    using value_type = IterationManager::Event_t;
+    using difference_type = std::ptrdiff_t;
+    using reference = value_type const&;
+    using pointer = value_type const*;
+    using iterator_category = std::input_iterator_tag;
+    
+    Iterator() = default;
+    Iterator(std::shared_ptr<IterationManager> manager)
+      : fManager{ std::move(manager) }
+      { if (!fManager->restart()) make_end(); }
+    
+    Iterator& operator++ ()
+      { if (fManager && !fManager->next()) make_end(); return *this; }
+    
+    // Operation `++it` does not require any copy of `it` to be dereferentiable
+    // or in the range of `operator ==`. Operation `it++` returns a copy of `it`
+    // (before increment), so that copy also does not need to satisfy those
+    // requirements after the increment has happened. Here `it++` returns an
+    // end iterator; it is confusing, but forking the iterator would mean to
+    // create a new manager, which we just don't want to try to support.
+    Iterator operator++ (int) { ++*this; return {}; }
+    
+    reference operator* () const { return fManager->event(); }
+    pointer operator-> () const { return &(fManager->event()); }
+    
+    bool operator== (Iterator const& other) const
+      { return fManager == other.fManager; }
+    bool operator!= (Iterator const& other) const
+      { return fManager != other.fManager; }
+    
+  }; // Iterator
+  
+  EventIteration(std::unique_ptr<IterationManager> manager = {})
+    : fManager{ std::move(manager) } {}
+  
+  operator bool() const { return bool(fManager); }
+  bool operator! () const { return !*this; }
+  
+  Iterator begin() { return Iterator{ fManager }; }
+  Iterator end() { return Iterator{}; }
+  
+    private:
+  std::shared_ptr<IterationManager> fManager; // Hidden polymorphic behavior
+  
+}; // EventIteration
+
+template <typename IterManager, typename... Args>
+EventIteration iterate(Args&&... args)
+  { return { std::make_unique<IterManager>(std::forward<Args>(args)...) }; }
+
+
+bool EventIteration::IterationManager::restart() {
+  mf::LogTrace{ "DrawPMTwaveforms" }
+    << "EventIteration::IterationManager::restart():"
+    " resetting counter and skipping " << fBeginIndex << " events";
+  
+  fCurrentIndex = 0;
+  
+  if (fBeginIndex >= fEndIndex) return false;
+  if (!doRestart()) return false;
+  
+  while (currentIndex() < fBeginIndex) { // skip events if needed
+    if (!fetchNext()) return false;
+  }
+  
+  return true;
+}
+
+bool EventIteration::IterationManager::fetchNext() {
+  if (!doNext()) return false;
+  ++fCurrentIndex;
+  return true;
+} // EventIteration::IterationManager::fetchNext()
+
+bool EventIteration::IterationManager::next() {
+  
+  mf::LogTrace{ "DrawPMTwaveforms" }
+    << "EventIteration::IterationManager::next(): index range "
+    << fBeginIndex << " to " << fEndIndex << ", " << currentIndex()
+    << " at call";
+  
+  if (currentIndex() + 1 >= fEndIndex) return false;
+  
+  return fetchNext();
+} // EventIteration::IterationManager::next()
+
+
+class PreemptiveOstreamSilencer {
+  
+  std::ostream* fStream;
+  std::streambuf* fBuffer;
+  
+    public:
+  PreemptiveOstreamSilencer(std::ostream& stream)
+    : fStream{ &stream }, fBuffer{ fStream->rdbuf(nullptr) } {}
+  ~PreemptiveOstreamSilencer() { restore(); }
+  
+  void restore() { if (fBuffer) { fStream->rdbuf(fBuffer); fBuffer = nullptr; } }
+  
+}; // PreemptiveOstreamSilencer
+
+
+class InputListReader: public EventIteration::IterationManager {
+    protected:
+  using EventIteration::IterationManager::IterationManager;
+  
+  std::vector<std::string> toFileList(std::vector<InputSpec_t> const& inputList)
+    {
+      std::vector<std::string> fileList;
+      fileList.reserve(inputList.size());
+      for (InputSpec_t const& spec: inputList) fileList.push_back(spec.inputFile);
+      return fileList;
+    } // toFileList()
+
+}; // InputListReader
+
+
+
+class FileListReader: private PreemptiveOstreamSilencer, public InputListReader {
+  
+    public:
+  
+  FileListReader(
+    std::vector<InputSpec_t> const& inputList,
+    std::size_t maxEvents = std::numeric_limits<std::size_t>::max(),
+    std::size_t skip = 0
+    )
+    : PreemptiveOstreamSilencer{ std::cout }
+    , InputListReader{ maxEvents, skip }, fEvent{ toFileList(inputList) }
+    { PreemptiveOstreamSilencer::restore(); }
+  
+    protected:
+  
+  virtual bool doRestart() override
+    {
+      PreemptiveOstreamSilencer const muteCout{ std::cout };
+      fEvent.toBegin();
+      return !fEvent.atEnd();
+    }
+  
+  virtual bool doNext() override
+    {
+      PreemptiveOstreamSilencer const muteCout{ std::cout };
+      fEvent.next();
+      mf::LogTrace{ "DrawPMTwaveforms" }
+        << "\nFileListReader::doNext(): after next(), event "
+        << (fEvent.eventEntry() + 1) << " / " << fEvent.numberOfEventsInFile()
+        << " of file #" << fEvent.fileEntry() << (fEvent.atEnd()? " (end)": "");
+      return !fEvent.atEnd();
+    }
+  
+    private:
+  Event_t fEvent;
+  
+  virtual Event_t const& doEvent() const override { return fEvent; }
+  
+}; // FileListReader
+
+
+class EventPickingReader: public FileListReader {
+  
+    public:
+  
+  EventPickingReader(
+    std::vector<InputSpec_t> const& inputList,
+    std::set<art::EventID> eventList,
+    std::size_t maxEvents = std::numeric_limits<std::size_t>::max(),
+    std::size_t skip = 0
+    )
+    : FileListReader{ inputList, maxEvents, skip }
+    , fRemainingEvents{ std::move(eventList) }
+    {}
+  
+  /// Prints a summary of the events that were not found.
+  ~EventPickingReader()
+    {
+      if (fRemainingEvents.empty()) return;
+      mf::LogWarning log("runAnalysis");
+      log << fRemainingEvents.size() << " of the requested events were not found:";
+      for (art::EventID const& eventID: fRemainingEvents)
+        log << "\n  " << eventID;
+    }
+  
+    private:
+  
+  std::set<art::EventID> fRemainingEvents;
+  
+  virtual bool doRestart() override
+    {
+      if (fRemainingEvents.empty()) return false;
+      if (!FileListReader::doRestart()) return false;
+      return consumeEventID()? true: doNext();
+    }
+  
+  virtual bool doNext() override
+    {
+      if (fRemainingEvents.empty()) return false;
+      do {
+        if (!FileListReader::doNext()) return false;
+      } while(!consumeEventID());
+      return true;
+    }
+  
+  bool consumeEventID()
+    {
+      auto const it = fRemainingEvents.find(event().eventAuxiliary().eventID());
+      if (it == fRemainingEvents.end()) return false;
+      fRemainingEvents.erase(it);
+      return true;
+    }
+  
+}; // EventPickingReader
+
+
+/// Reads one event per file specification.
+class EventSeekingReader: public InputListReader {
+  
+    public:
+  
+  EventSeekingReader(
+    std::vector<InputSpec_t> inputList,
+    std::size_t maxEvents = std::numeric_limits<std::size_t>::max(),
+    std::size_t skip = 0
+    )
+    : InputListReader{ maxEvents, skip }
+    , fInputList(inputList.begin(), inputList.end())
+    {}
+  
+    private:
+  
+  std::vector<InputSpec_t> const fInputList;
+  std::vector<InputSpec_t>::const_iterator itNextInput;
+  
+  std::optional<Event_t> fEvent;
+  
+  virtual bool doRestart() override
+    { itNextInput = fInputList.begin(); return fetchNext(); }
+  
+  virtual bool doNext() override { return fetchNext(); }
+  
+  virtual Event_t const& doEvent() const override { return fEvent.value(); }
+  
+  bool fetchNext()
+    {
+      if (itNextInput == fInputList.end()) return false;
+      PreemptiveOstreamSilencer const muteCout{ std::cout };
+      loadNextFile();
+      assert(fEvent->fileEntry() == std::distance(fInputList.begin(), itNextInput));
+      std::size_t const index = (itNextInput++)->index;
+      skipEntries(index);
+      return fEvent->eventEntry() == index;
+    }
+  
+  bool skipEntries(std::size_t n)
+    {
+      assert(fEvent);
+      bool const toEOF
+        = (fEvent->eventEntry() + n >= fEvent->numberOfEventsInFile());
+      while (n-- > 0) fEvent->next();
+      return toEOF;
+    }
+
+  void loadNextFile()
+    {
+      if (itNextInput == fInputList.begin()) { // haven't (re)started yet
+        if (fEvent) fEvent->toBegin();
+        else fEvent.emplace(toFileList(fInputList));
+      }
+      else {
+        assert(fEvent);
+        if (!skipEntries(fEvent->numberOfEventsInFile() - fEvent->eventEntry()))
+          throw std::logic_error{ "loadNextFile() did not get to EOF" };
+      }
+    }
+
+  bool isValidLocator(InputSpec_t const& spec) const
+    { return !spec.inputFile.empty() && spec.hasIndex(); }
+  
+}; // EventSeekingReader
 
 
 // -----------------------------------------------------------------------------
@@ -1721,9 +2098,100 @@ std::unique_ptr<TGraph> DrawPMTwaveforms::drawWaveform
 
 
 // -----------------------------------------------------------------------------
+std::string& stripLine(std::string& line) {
+  static const char* blanks = " \t\r\n";
+  std::string::size_type const start
+    = std::min(line.find_first_not_of(blanks), line.size());
+  std::string::size_type const end
+    = std::min(line.find_last_not_of(blanks) + 1, line.size());
+  if (start >= end) line.clear();
+  else line = line.substr(start, end);
+  return line;
+} // stripLine()
+
+
+class KeyValueParser {
+    public:
+  
+  enum State_t {
+    stSuccess,    // valid results are stored
+    stFailure,    // generic failure; better to add specific ones below though
+    stSkipToEnd,  // no result, the rest of the line should be ignored
+    stNoMoreData, // there was no value available, but no need to skip
+    stParserError
+  };
+  
+  struct Error: std::runtime_error { using std::runtime_error::runtime_error; };
+  
+  // C++23: use std::expected<std::pair<std::string, std::string>, State_t>
+  struct Result_t {
+    State_t state = stFailure;
+    std::string key, value;
+    
+    operator bool() const { return state == stSuccess; }
+    bool operator!() const { return state != stSuccess; }
+  };
+  
+  Result_t nextKeyValue(std::istream& stream) const
+    {
+      std::string key, value;
+      
+      if (!(stream >> key)) return { stNoMoreData };
+      
+      if (key.empty() || (key[0] == '#'))
+        return { stSkipToEnd };
+      
+      // handle "key:value" with no spaces
+      bool needColumn = true;
+      if (auto const iCol = key.find(':'); iCol != std::string::npos) {
+        value = key.substr(iCol + 1);
+        key = key.substr(0, iCol);
+        needColumn = false;
+      }
+      
+      if (value.empty() && !(stream >> std::quoted(value)))
+        throw Error{ "No value available for key '" + key + "'." };
+      
+      if (!value.empty()) {
+        if (needColumn) {
+          if (value.front() == ':') {
+            value = value.substr(1);
+            if (value.empty() && !(stream >> std::quoted(value)))
+              throw Error{ "No value available for key '" + key + "'!" };
+            needColumn = false;
+          }
+          else {
+            throw Error{ "Key '" + key + "' and value '" + value
+              + "' are not separated by ':'." };
+          }
+        }
+        else if (value.front() == ':') {
+          throw Error{ "Key '" + key + "' and value '" + value.substr(1)
+            + "' are separated by multiple ':'." };
+        }
+      } // if value is not empty yet
+      
+      if (value.empty() || (value[0] == '#')) {
+        throw Error{
+          "Line abruptly ended with a comment while looking for the value of '"
+          + key + "'"
+          };
+      }
+      
+      return { stSuccess, std::move(key), std::move(value) };
+    } // nextKeyValue()
+  
+}; // KeyValueParser
+
+
+// -----------------------------------------------------------------------------
 class EventListParser {
   
     public:
+  
+  struct ParserError: std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
   
   struct ListEntry_t {
     static constexpr art::RunNumber_t NoRun
@@ -1752,15 +2220,9 @@ class EventListParser {
   
     private:
   
-  struct ParserError: std::runtime_error {
-    using std::runtime_error::runtime_error;
-  };
-  
   ListEntry_t parseLine(std::istream& stream) const;
   
   void addToList(EventList_t& list, ListEntry_t const& entry) const;
-  
-  static std::string& strip(std::string& line);
   
 }; // EventListParser
 
@@ -1774,7 +2236,7 @@ auto EventListParser::parseStream(std::istream& stream) const -> EventList_t {
   while (std::getline(stream, line)) {
     ++iLine;
     
-    strip(line);
+    stripLine(line);
     if (line.empty() || (line[0] == '#')) continue; // empty or comment line
     
     std::istringstream lineStream{ line };
@@ -1782,7 +2244,7 @@ auto EventListParser::parseStream(std::istream& stream) const -> EventList_t {
     try {
       addToList(eventList, parseLine(lineStream));
     }
-    catch (ParserError const& e) {
+    catch (std::runtime_error const& e) {
       mf::LogProblem("EventListParser") << "Error parsing line #" << iLine
         << " of the event list.";
       throw;
@@ -1803,54 +2265,13 @@ auto EventListParser::parseStream(std::istream& stream) const -> EventList_t {
 auto EventListParser::parseLine(std::istream& stream) const -> ListEntry_t {
   
   ListEntry_t entry;
+  KeyValueParser keyValueParser;
   while (stream) {
     
-    std::string key, value;
-    
-    if (!(stream >> key)) break;
-    
-    if (key.empty() || (key[0] == '#')) break;
-    
-    // handle "key:value" with no spaces
-    bool needColumn = true;
-    if (auto const iCol = key.find(':'); iCol != std::string::npos) {
-      value = key.substr(iCol + 1);
-      key = key.substr(0, iCol);
-      needColumn = false;
-    }
+    auto [ parseState, key, value ] = keyValueParser.nextKeyValue(stream);
+    if (parseState != KeyValueParser::stSuccess) break;
     
     try {
-      if (value.empty() && !(stream >> value)) {
-        throw ParserError{ "No value available for key '" + key + "'." };
-      }
-      
-      if (!value.empty()) {
-        if (needColumn) {
-          if (value.front() == ':') {
-            value = value.substr(1);
-            if (value.empty() && !(stream >> value)) {
-              throw ParserError{ "No value available for key '" + key + "'!" };
-            }
-            needColumn = false;
-          }
-          else {
-            throw ParserError{ "Key '" + key + "' and value '" + value
-              + "' are not separated by ':'." };
-          }
-        }
-        else if (value.front() == ':') {
-          throw ParserError{ "Key '" + key + "' and value '" + value.substr(1)
-            + "' are separated by multiple ':'." };
-        }
-      } // if value is not empty yet
-      
-      if (value.empty() || (value[0] == '#')) {
-        throw ParserError{
-          "Line abruptly ended with a comment while looking for the value of '"
-          + key + "'"
-          };
-      }
-      
       auto toInt = [](std::string const& s)
         {
           char* str_end = nullptr;
@@ -1881,7 +2302,7 @@ auto EventListParser::parseLine(std::istream& stream) const -> ListEntry_t {
       }
       
     } // try
-    catch (ParserError const&) {
+    catch (std::runtime_error const&) {
       mf::LogProblem("EventListParser")
         << "Error dealing with the value of key "
         << std::quoted(key) << " (" << std::quoted(value) << ")";
@@ -1911,43 +2332,182 @@ void EventListParser::addToList
 } // EventListParser::addToList()
 
 
-std::string& EventListParser::strip(std::string& line) {
-  std::string::size_type const start
-    = std::min(line.find_first_not_of(" \t"), line.size());
-  std::string::size_type const end
-    = std::min(line.find_last_not_of(" \t") + 1, line.size());
-  if (start >= end) line.clear();
-  else line = line.substr(start, end);
-  return line;
-} // EventListParser::strip()
+// -----------------------------------------------------------------------------
+
+
+class EventLocationParser {
+  
+    public:
+  
+  using Entry_t = InputSpec_t;
+  
+  struct ParserError: std::runtime_error {
+    using std::runtime_error::runtime_error;
+  };
+  
+  struct ListEntry_t: Entry_t {
+    bool isValid() const { return !inputFile.empty() && hasIndex(); }
+  }; // ListEntry_t
+  
+  using EventList_t = std::vector<Entry_t>;
+  
+  EventList_t parseStream(std::istream& stream) const;
+  
+    private:
+  
+  ListEntry_t parseLine(std::istream& stream) const;
+  
+  void addToList(EventList_t& list, ListEntry_t entry) const;
+  
+}; // EventLocationParser
+
+
+auto EventLocationParser::parseStream(std::istream& stream) const -> EventList_t {
+  
+  std::string line;
+  unsigned int iLine = 0;
+  
+  EventList_t eventList;
+  while (std::getline(stream, line)) {
+    ++iLine;
+    
+    stripLine(line);
+    if (line.empty() || (line[0] == '#')) continue; // empty or comment line
+    
+    std::istringstream lineStream{ line };
+    
+    try {
+      addToList(eventList, parseLine(lineStream));
+    }
+    catch (std::runtime_error const& e) {
+      mf::LogProblem("EventLocationParser") << "Error parsing line #" << iLine
+        << " of the event list.";
+      throw;
+    }
+    
+  } // while
+  
+  if (!stream.eof()) {
+    mf::LogWarning("EventLocationParser")
+      << "Parsing of the event list stopped after " << (iLine+1)
+      << " lines without reaching the end of file.";
+  }
+  
+  return eventList;
+} // EventLocationParser::parseStream()
+
+
+auto EventLocationParser::parseLine(std::istream& stream) const -> ListEntry_t {
+  
+  auto toInt = [](std::string const& s)
+    {
+      char* str_end = nullptr;
+      auto const val = std::strtol(s.c_str(), &str_end, 10);
+      if (str_end != (s.data() + s.size())) {
+        throw ParserError{ "Error converting '" + s
+          + "' into an integer (error from: '"
+          + s.substr(str_end - s.data()) + "'." };
+      }
+      return val;
+    };
+  
+  ListEntry_t entry;
+  KeyValueParser keyValueParser;
+  while (stream) {
+    
+    auto [ parseState, key, value ] = keyValueParser.nextKeyValue(stream);
+    if (parseState != KeyValueParser::stSuccess) break;
+    
+    try {
+      if (key == "File" || key == "F") {
+        entry.inputFile = std::move(value);
+      }
+      else if (key == "Index" || key == "I") {
+        entry.index = toInt(value);
+      }
+      else {
+        throw ParserError
+          { "Unsupported key: '" + key + "' (='" + value + "')." };
+      }
+      
+    } // try
+    catch (std::runtime_error const&) {
+      mf::LogProblem("EventLocationParser")
+        << "Error dealing with the value of key "
+        << std::quoted(key) << " (" << std::quoted(value) << ")";
+      throw;
+    }
+    
+  } // while (stream)
+  
+  if (!entry.isValid()) {
+    throw ParserError{ "Incomplete entry: needs both File and Index." };
+  }
+  
+  return entry;
+} // EventLocationParser::parseLine()
+
+
+void EventLocationParser::addToList
+  (EventList_t& list, ListEntry_t entry) const
+{
+  if (entry.isValid()) list.push_back(std::move(entry));
+} // EventLocationParser::addToList()
 
 
 // -----------------------------------------------------------------------------
-std::set<art::EventID> parseEventList(std::string const& eventListFilePath) {
+template <typename Parser>
+auto parseInputList(std::string const& listPath, Parser&& parser = Parser{})
+  -> decltype(parser.parseStream(std::declval<std::istream&>()))
+{
+  if (listPath.empty()) return {};
   
-  if (eventListFilePath.empty()) return {};
-  
-  std::ifstream inputFile{ eventListFilePath };
-  if (!inputFile.is_open()) {
-    throw std::runtime_error
-      { "Can't open event list file '" + eventListFilePath + "'" };
-  }
-  
-  EventListParser parser;
+  std::ifstream inputFile{ listPath };
+  if (!inputFile.is_open())
+    throw std::runtime_error{ "Can't open input list '" + listPath + "'" };
   
   try {
     return parser.parseStream(inputFile);
   }
   catch (std::runtime_error const&) {
-    mf::LogProblem("runAnalysis") << "Error parsing event list file '"
-      << eventListFilePath << "'.";
+    mf::LogProblem("runAnalysis") << "Error parsing input file '"
+      << listPath << "'.";
     throw;
   }
   
-} // parseEventList()
+} // parseInputList()
 
 
 // -----------------------------------------------------------------------------
+namespace util {
+  enum class InputType: unsigned int {
+    FileList,
+    EventList,
+    EventLocation,
+    NInputTypes,
+    Default = FileList
+  }; // InputType
+
+  // ---------------------------------------------------------------------------
+  template <>
+  struct StandardSelectorFor<InputType>
+    : public MultipleChoiceSelection<util::InputType>
+  {
+    StandardSelectorFor()
+      : MultipleChoiceSelection<util::InputType>{
+        { InputType::FileList, "filelist" },
+        { InputType::EventList, "eventlist", "eventids", "IDs" },
+        { InputType::EventLocation, "eventlocation", "locations" },
+        { InputType::NInputTypes, "help" }
+      }
+      {}
+  }; // StandardSelectorFor<InputType>
+  
+} // namespace util
+
+using InputTypeSelector = util::StandardSelectorFor<util::InputType>;
+
+
 struct AnalysisRunOptions_t {
 
   /// Path to the FHiCL configuration to be used for the services.
@@ -1955,6 +2515,7 @@ struct AnalysisRunOptions_t {
   
   /// Collection of paths of input file names.
   std::vector<std::string> inputFiles;
+  util::InputType inputType = util::InputType::NInputTypes;
   
   std::optional<std::string> outputFile;
   std::optional<unsigned int> maxEvents; // 0 means unset
@@ -2004,10 +2565,21 @@ int runAnalysis(AnalysisRunOptions_t const& options) {
   if (inputFiles.empty()) {
     throw std::runtime_error("An input file is required!");
   }
-  if (inputFiles.size() != 1) {
-    throw std::runtime_error("Support for multiple input parameters not implemented yet!"); // TODO
-  }
-  std::vector<std::string> const allInputFiles = expandInputFiles(inputFiles);
+  
+  // so far, do patchwork to accommodate all options for better or for worse
+  std::vector<InputSpec_t> allInputSpecs;
+  switch (options.inputType) {
+    case util::InputType::FileList:
+    case util::InputType::EventList:
+      for (std::string path: expandInputFiles(inputFiles))
+        allInputSpecs.push_back(InputSpec_t{ std::move(path) });
+      break;
+    case util::InputType::EventLocation:
+      for (std::string const& inputFile: inputFiles)
+        append(allInputSpecs, parseInputList<EventLocationParser>(inputFile));
+      break;
+    default: throw std::logic_error{ "Unexpected input type!" };
+  } // switch input type
 
   /*
    * other parameters
@@ -2045,28 +2617,33 @@ int runAnalysis(AnalysisRunOptions_t const& options) {
   
   unsigned int numEvents { 0U };
   
-  std::set<art::EventID> remainingEvents
-    { begin(options.selectEvents), end(options.selectEvents) };
-  bool const bSelectingEvents = !remainingEvents.empty();
-
   /*
    * the event loop
    */
-  if (maxEvents) // if user requested zero events, don't loop at all
-  for (gallery::Event event(allInputFiles); !event.atEnd(); event.next()) {
+  EventIteration eventIteration;
+  switch (options.inputType) {
+    case util::InputType::FileList:
+      eventIteration = iterate<FileListReader>(allInputSpecs, maxEvents, nSkip);
+      break;
+    case util::InputType::EventList:
+      {
+        eventIteration = iterate<EventPickingReader>(
+          allInputSpecs,
+          std::set(begin(options.selectEvents), end(options.selectEvents)),
+          maxEvents, nSkip
+          );
+      }
+      break;
+    case util::InputType::EventLocation:
+      eventIteration
+        = iterate<EventSeekingReader>(allInputSpecs, maxEvents, nSkip);
+      break;
+  } // switch input type
+  assert(eventIteration);
+  
+  for (gallery::Event const& event: eventIteration) {
     
     art::EventID const& eventID = event.eventAuxiliary().eventID();
-    if (bSelectingEvents) {
-      if (remainingEvents.count(eventID) == 0) {
-        mf::LogTrace("runAnalysis") << "Event " << eventID << " skipped.";
-        continue;
-      }
-      remainingEvents.erase(eventID);
-      mf::LogTrace("runAnalysis") << "Event " << eventID << " found ("
-        << remainingEvents.size() << " more to go).";
-    } // if event selection
-    
-    if (nSkip > 0) { --nSkip; continue; }
     
     // *************************************************************************
     // ***  SINGLE EVENT PROCESSING BEGIN  *************************************
@@ -2088,19 +2665,7 @@ int runAnalysis(AnalysisRunOptions_t const& options) {
     // ***  SINGLE EVENT PROCESSING END    *************************************
     // *************************************************************************
 
-    // checking this after processing avoids pointless load of the next file
-    if (numEvents >= maxEvents) {
-      mf::LogVerbatim("runAnalysis") << "Maximum number of events reached.";
-      break;
-    }
   } // for
-  
-  if (!remainingEvents.empty()) {
-    mf::LogWarning log("runAnalysis");
-    log << remainingEvents.size() << " of the requested events were not found:";
-    for (art::EventID const& eventID: remainingEvents)
-      log << "\n  " << eventID;
-  }
   
   plotAlg.finish();
   
@@ -2126,9 +2691,11 @@ int main(int argc, char** argv) {
   // (but in case of conflict, command line arguments prevail)
   AnalysisRunOptions_t args;
   
+  InputTypeSelector inputTypeSelector;
+  
   unsigned int maxEvents = 0;
   unsigned int skipEvents = 0;
-  std::string outputFile, selectEventFilePath;
+  std::string outputFile, inputTypeStr, selectEventFilePath;
   namespace po = boost::program_options;
   po::options_description desc("Options");
   desc.add_options()
@@ -2137,6 +2704,8 @@ int main(int argc, char** argv) {
       "FHiCL configuration")
     ("output,o", po::value(&outputFile),
       "output ROOT file")
+    ("inputtype,f", po::value(&inputTypeStr),
+      "type of input ('help' for a list)")
     ("select", po::value(&selectEventFilePath),
       "file in FHiCL format with the list of selected events")
     ("maxevents,n", po::value(&maxEvents),
@@ -2157,7 +2726,9 @@ int main(int argc, char** argv) {
       );
     if (vm.count("help")) { 
       std::cout << desc
-        << "\n\nThe FHiCL configuration file is in the following format:\n";
+        << "\nValid input type options: "
+          << inputTypeSelector.optionListString() << "."
+        << "\nThe FHiCL configuration file follows the format:\n";
       DrawPMTwaveforms::printConfigurationHelp(std::cout);
       return 0;
     }
@@ -2167,12 +2738,41 @@ int main(int argc, char** argv) {
     return 2;
   }
   // one day Boost.ProgramOptions will support std::optional directly...
+  if (vm.count("inputtype") > 0) {
+    try {
+      args.inputType = inputTypeSelector.parse(inputTypeStr);
+    }
+    catch (InputTypeSelector::UnknownOptionError const&) {
+      std::cerr
+        << "Invalid input type '" << inputTypeStr << "'. Valid options:\n"
+        << inputTypeSelector.optionListDump(" - ");
+      return 1;
+    }
+    if (args.inputType == util::InputType::NInputTypes) {
+      std::cout << "Valid input type options:\n"
+        << inputTypeSelector.optionListDump(" - ");
+      return 0;
+    }
+  }
+  
   if (vm.count("maxevents") > 0) args.maxEvents = maxEvents;
   if (vm.count("skip") > 0) args.skipEvents = skipEvents;
   if (vm.count("output") > 0) args.outputFile = outputFile;
   
-  if (vm.count("select") > 0)
-    args.selectEvents = parseEventList(selectEventFilePath);
+  if (vm.count("select") > 0) {
+    if (args.inputType == util::InputType::NInputTypes)
+      args.inputType = util::InputType::EventList;
+    if (args.inputType != util::InputType::EventList) {
+      std::cerr << "Event selection list can be specified only when using '"
+        << inputTypeSelector.get(util::InputType::EventList).name()
+        << "' input type." << std::endl;
+      return 1;
+    }
+    args.selectEvents = parseInputList<EventListParser>(selectEventFilePath);
+  }
+  
+  if (args.inputType == util::InputType::NInputTypes)
+    args.inputType = util::InputType::Default;
 
   return runAnalysis(args);
 } // main()
